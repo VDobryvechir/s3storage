@@ -3,6 +3,7 @@ import socket
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import boto3
@@ -17,7 +18,7 @@ def env(tmp_path_factory):
         port = s.getsockname()[1]
     settings = {**os.environ, "S3_ROOT": str(tmp_path_factory.mktemp("root")), "S3_ACCESS_KEY": "a", "S3_SECRET_KEY": "b",
                 "S3_HOST": "127.0.0.1", "S3_PORT": str(port), "S3_ROUTE": "/s3", "PYTHONUTF8": "1",
-                "S3_ENDPOINT": f"http://127.0.0.1:{port}/s3", "S3_REGION": "us-east-1"}
+                "S3_ENDPOINT": f"http://127.0.0.1:{port}/s3", "S3_REGION": "us-east-1", "S3_EXEC_TOKEN": "t"}
     # The real interpreter: a Windows venv launcher would leave the server running.
     python = getattr(sys, "_base_executable", sys.executable)
     server = subprocess.Popen([python, str(HERE.parent / "server" / "server.py"), "none"], env=settings)
@@ -115,6 +116,25 @@ def test_errors(client, env, tmp_path):
         client("upload", "f", "bkt-errors", code=1)
     finally:
         env["S3_SECRET_KEY"] = good
+
+
+def test_exec(env, tmp_path):
+    def run(code, stdin=b"", token="t"):
+        (tmp_path / "s.py").write_text(code)
+        command = subprocess.list2cmdline([sys.executable, "s.py"])
+        r = subprocess.run([sys.executable, str(HERE / "client.py"), "exec", str(tmp_path), command],
+                           env={**env, "S3_EXEC_TOKEN": token}, input=stdin, capture_output=True, timeout=60)
+        assert b"Traceback" not in r.stderr and b"Fatal" not in r.stderr, r.stderr
+        return r.returncode, r.stdout, r.stderr
+
+    end = os.linesep.encode()
+    assert run("import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)") == (7, b"out" + end, b"err" + end)
+    data = os.urandom(3_000_000)
+    code = "import sys, zlib; print(zlib.crc32(sys.stdin.buffer.read()))"
+    assert run(code, data) == (0, str(zlib.crc32(data)).encode() + end, b"")
+    assert run("import time; time.sleep(3); print(1)")[:2] == (0, b"1" + end)
+    code, _, err = run("print(1)", token="wrong")
+    assert code == 1 and b"Wrong token" in err
 
 
 @pytest.mark.skipif(os.name != "nt", reason="junctions")

@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlencode
 
 from . import auth
 from .checksums import ALGORITHMS, b64, composite
+from .commands import MAX_WAIT, CommandError, Commands
 from .errors import NotModified, S3Error
 from .storage import CHUNK, WINDOWS
 from .streams import AwsChunkedBody, FormFile, HttpBody
@@ -28,6 +29,8 @@ log = logging.getLogger("s3server")
 OWNER_ID = hashlib.sha256(b"s3server").hexdigest()
 XSI = "http://www.w3.org/2001/XMLSchema-instance"
 MAX_XML = 16 * 1024 * 1024
+MAX_JSON = 16 * 1024 * 1024
+EXEC = "_exec"          # not a valid bucket name
 MIN_PART = 5 * 1024 * 1024
 KEEPALIVE_AFTER = 10    # seconds before a slow operation starts sending whitespace
 STORED_HEADERS = ("Content-Type", "Cache-Control", "Content-Disposition", "Content-Encoding",
@@ -325,6 +328,8 @@ class Handler(BaseHTTPRequestHandler):
         method, q = self.command, self.query
         if method == "OPTIONS":
             return self.preflight()
+        if self.bucket == EXEC:
+            return self.command_api()
         if (method == "POST" and self.bucket and not self.key
                 and self.headers.get_content_type() == "multipart/form-data"):
             return self.post_object()   # authenticated by its signed policy
@@ -343,6 +348,77 @@ class Handler(BaseHTTPRequestHandler):
         if self.bucket and operation != self.create_bucket:
             self.store.bucket(self.bucket)      # fail before the body is transferred
         operation()
+
+    # ------------------------------------------------------------- commands
+
+    def command_api(self):
+        """JSON API to execute commands, see README.md."""
+        try:
+            operation = {"": self.exec_start, "output": self.exec_output, "input": self.exec_input,
+                         "kill": self.exec_kill}.get(self.key)
+            if operation is None:
+                raise CommandError(404, "NoSuchOperation", "Unknown operation")
+            if self.command != "POST":
+                raise CommandError(405, "MethodNotAllowed", "Use POST")
+            if not self.config.exec_token:
+                raise CommandError(403, "Disabled", "S3_EXEC_TOKEN is not set on the server")
+            result = operation(self._read_json())
+            status = 202 if result.get("session") else 200
+        except (CommandError, S3Error) as e:
+            status, result = e.status, {"error": e.code, "message": e.message}
+        self.respond(status, {"Content-Type": "application/json", "Cache-Control": "no-store"},
+                     json.dumps(result).encode())
+
+    def _read_json(self):
+        data = bytearray()
+        while piece := self.body.read(CHUNK):
+            data += piece
+            if len(data) > MAX_JSON:
+                raise CommandError(413, "TooLarge", "The request is too large")
+        try:
+            values = json.loads(data)
+        except (ValueError, RecursionError):
+            values = None
+        if not isinstance(values, dict):
+            raise CommandError(400, "InvalidRequest", "The body must be a JSON object")
+        return values
+
+    @staticmethod
+    def _value(values, name, kind=str, default=None):
+        value = values.get(name, default)
+        if not isinstance(value, kind) or kind is not bool and isinstance(value, bool):
+            raise CommandError(400, "InvalidRequest", f"'{name}' is missing or has the wrong type")
+        return value
+
+    def _wait_seconds(self, values):
+        return min(max(self._value(values, "wait", (int, float), MAX_WAIT), 0), MAX_WAIT)
+
+    def _program(self, values):
+        return self.server.commands.find(self._value(values, "session"))
+
+    def exec_start(self, values):
+        if not auth.signatures_equal(self._value(values, "token"), self.config.exec_token):
+            log.warning("Command with a wrong token from %s", self.address_string())
+            raise CommandError(403, "AccessDenied", "Wrong token")
+        folder, command = self._value(values, "cwd"), self._value(values, "command")
+        return self.server.commands.execute(folder, command, self._wait_seconds(values))
+
+    def exec_output(self, values):
+        return self._program(values).wait(self._wait_seconds(values), for_output=True)
+
+    def exec_input(self, values):
+        text = self._value(values, "input", default="")
+        try:
+            data = base64.b64decode(self._value(values, "input_base64", default=""), validate=True)
+        except ValueError:
+            raise CommandError(400, "InvalidRequest", "'input_base64' is not valid") from None
+        data = text.encode("utf-8", "replace") + data
+        self._program(values).send(data, self._value(values, "eof", bool, False))
+        return {"status": "accepted"}
+
+    def exec_kill(self, values):
+        self._program(values).kill()
+        return {"status": "killed"}
 
     def _reject_unsupported_headers(self):
         """Never pretend that data was encrypted or locked."""
@@ -1295,6 +1371,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, config, storage):
         self.config, self.storage = config, storage
+        self.commands = Commands(config.root)
         if ":" in config.host:
             self.address_family = socket.AF_INET6
         super().__init__((config.host, config.port), Handler)
@@ -1305,6 +1382,10 @@ class Server(ThreadingHTTPServer):
         self.socket.bind(self.server_address)
         self.server_address = self.socket.getsockname()
         self.server_name, self.server_port = self.server_address[:2]
+
+    def server_close(self):
+        super().server_close()
+        self.commands.close()
 
     def handle_error(self, request, client_address):
         log.debug("Connection from %s failed", client_address, exc_info=True)

@@ -1,14 +1,20 @@
-"""Copy files and folders between this computer and an S3 server.
+"""Copy files and folders between this computer and an S3 server, and execute commands there.
 
   python client.py upload   LOCAL  BUCKET[/PATH]
   python client.py download BUCKET[/PATH]  [LOCAL]
+  python client.py exec     FOLDER "COMMAND"
 """
 import argparse
+import base64
+import json
 import mimetypes
 import os
 import re
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -285,6 +291,89 @@ def download(s3, remote, local, workers):
     return run(jobs, workers, failures)
 
 
+# --------------------------------------------------------------------- exec
+
+class ExecError(UserError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def exec_request(settings, operation="", **values):
+    request = urllib.request.Request(settings["S3_ENDPOINT"].rstrip("/") + "/_exec" + operation,
+                                     json.dumps(values).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        try:
+            error = json.load(e)
+            code, message = error["error"], error["message"]
+        except (ValueError, KeyError, TypeError):
+            code, message = "", f"The server answered {e.code} {e.reason}"
+        raise ExecError(code, message) from None
+
+
+def forward_input(settings, session):
+    """Send what is typed or piped into this program to the remote one."""
+    # Not sys.stdin: a thread blocked in it would crash Python at exit.
+    source, typed = open(0, "rb", closefd=False), sys.stdin.isatty()
+    while True:
+        data = source.readline() if typed else source.read1(256 * 1024)
+        if not data:
+            values = {"eof": True}
+        elif typed:     # send as text, whatever the encoding of this console
+            values = {"input": data.decode(sys.stdin.encoding, "replace").replace("\r\n", "\n")}
+        else:
+            values = {"input_base64": base64.b64encode(data).decode()}
+        while True:
+            try:
+                exec_request(settings, "/input", session=session, **values)
+                break
+            except ExecError as e:
+                if e.code != "InputNotRead":
+                    return      # the program has finished
+                time.sleep(0.5)
+            except OSError as e:
+                print(f"Error: input was not sent: {e}", file=sys.stderr)
+                return
+        if not data:
+            return
+
+
+def execute(settings, folder, command):
+    """Returns the exit code of the remote program."""
+    if not settings.get("S3_EXEC_TOKEN"):
+        raise UserError("Missing setting: S3_EXEC_TOKEN (see .env.example)")
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(newline="")      # print line ends as received
+    session = None
+    try:
+        # Short waits: Ctrl+C has no effect on Windows during a request.
+        result = exec_request(settings, token=settings["S3_EXEC_TOKEN"], cwd=folder, command=command, wait=1)
+        while True:
+            print(result["stdout"], end="", flush=True)
+            print(result["stderr"], end="", file=sys.stderr, flush=True)
+            if result["status"] == "background":
+                print(f"Started in background, process {result['pid']}", file=sys.stderr)
+                return 0
+            if result["status"] == "finished":
+                break
+            if session is None:
+                session = result["session"]
+                if sys.stdin:
+                    threading.Thread(target=forward_input, args=(settings, session), daemon=True).start()
+            result = exec_request(settings, "/output", session=session, wait=2)
+    except KeyboardInterrupt:
+        if session:
+            exec_request(settings, "/kill", session=session)
+        raise
+    code = result["exit_code"]
+    if code < 0:
+        return 128 - code       # ended by a signal, as shells report it
+    return code - 2 ** 32 if code >= 2 ** 31 else code
+
+
 # ---------------------------------------------------------------------- main
 
 def positive(text):
@@ -296,7 +385,7 @@ def positive(text):
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")    # file names the console cannot display
-    parser = argparse.ArgumentParser(description="Copy files and folders to and from an S3 server.")
+    parser = argparse.ArgumentParser(description="Copy files and folders to and from an S3 server, and execute commands there.")
     parser.add_argument("--env", default=Path(__file__).with_name(".env"), help="settings file (default: .env next to client.py)")
     parser.add_argument("--workers", type=positive, default=4, help="files copied at the same time (default: 4)")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -306,9 +395,15 @@ def main():
     down = commands.add_parser("download", help="copy a file or folder from the server")
     down.add_argument("remote", help="BUCKET[/PATH]; end with / to force a folder")
     down.add_argument("local", nargs="?", help="destination (default: same name in the current folder)")
+    ex = commands.add_parser("exec", help="execute a command on the server")
+    ex.add_argument("folder", help="folder on the server in which to execute; relative to its S3_ROOT")
+    ex.add_argument("command_line", metavar="command", help="command line, in quotes; end with & to run in background")
     args = parser.parse_args()
     try:
-        s3 = connect(load_settings(args.env), args.workers)
+        settings = load_settings(args.env)
+        if args.command == "exec":
+            return execute(settings, args.folder, args.command_line)
+        s3 = connect(settings, args.workers)
         if args.command == "upload":
             failures = upload(s3, args.local, args.remote, args.workers)
         else:

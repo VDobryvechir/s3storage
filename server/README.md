@@ -39,6 +39,43 @@ If `S3_ROUTE=/s3`, the endpoint is `http://127.0.0.1:9000/s3`.
 - Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256
 - Path-style and (with `S3_DOMAIN`) virtual-hosted-style addressing
 
+## Executing commands
+
+Off unless `S3_EXEC_TOKEN` is set. **Whoever knows this token can do anything on this computer that the user
+running the server can.** It is sent as plain text, so use TLS outside a trusted network.
+
+All calls are `POST` with a JSON body, below the endpoint (including `S3_ROUTE`). They need no S3 signature.
+
+| Call | Body | Purpose |
+|---|---|---|
+| `/_exec` | `cwd`, `command`, `token`, [`wait`] | execute a command line in the shell |
+| `/_exec/output` | `session`, [`wait`] | next portion of output, as soon as there is one |
+| `/_exec/input` | `session`, [`input`], [`input_base64`], [`eof`] | write to the program's input; `eof: true` closes it |
+| `/_exec/kill` | `session` | end the program and the programs it started |
+
+`wait` is the longest time to wait in seconds, at most and by default 10. A relative `cwd` is relative to `S3_ROOT`.
+Include the line end in `input`. The first two calls answer:
+
+```json
+{"status": "waiting_input", "exit_code": null, "stdout": "Name? ", "stderr": "", "session": "kX3..."}
+```
+
+| HTTP | `status` | Meaning |
+|---|---|---|
+| 200 | `finished` | `exit_code` is set |
+| 200 | `background` | the command ended with `&`: started without waiting, output is discarded; `pid` is set |
+| 202 | `running` | not finished yet: continue with `session` |
+| 202 | `waiting_input` | the same, and the program is waiting for input |
+
+Errors have another HTTP status and the body `{"error": code, "message": text}`.
+
+- Each portion of output is returned once. A program with more than 4 MB of unread output is paused until it is read.
+- Programs that read the keyboard directly instead of standard input (some password prompts on Windows) cannot
+  receive input; they are reported as `running`. So are waiting programs on systems other than Windows and Linux.
+- `input` is sent to the program as UTF-8; use `input_base64` for other encodings and binary data. Output that is
+  not UTF-8 is decoded with the default encoding of the system.
+- A finished program is remembered for an hour. Stopping the server ends programs with a session, not background ones.
+
 ## Not supported
 
 These return `NotImplemented` instead of being silently ignored: bucket policies, lifecycle, replication,

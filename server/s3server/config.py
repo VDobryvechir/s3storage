@@ -35,6 +35,7 @@ class Config:
     domain: str = ""       # enables virtual-hosted-style: <bucket>.<domain>
     fsync: bool = True
     log_level: str = "INFO"
+    exec_token: str = field(default="", repr=False)     # empty: commands cannot be executed
 
     @classmethod
     def load(cls, env_file):
@@ -60,4 +61,5 @@ class Config:
             domain=get("S3_DOMAIN").lower().strip("."),
             fsync=get("S3_FSYNC", "true").lower() in ("1", "true", "yes", "on"),
             log_level=get("S3_LOG_LEVEL", "INFO").upper(),
+            exec_token=get("S3_EXEC_TOKEN"),
         )
